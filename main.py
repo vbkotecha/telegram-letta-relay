@@ -12,10 +12,10 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 # === CONFIG (from env vars) ===
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 LETTA_API_URL = os.environ.get("LETTA_API_URL", "https://api.letta.com")
-LETTA_API_KEY = os.environ["LETTA_API_KEY"]
-LETTA_AGENT_ID = os.environ["LETTA_AGENT_ID"]
+LETTA_API_KEY = os.environ.get("LETTA_API_KEY", "")
+LETTA_AGENT_ID = os.environ.get("LETTA_AGENT_ID", "")
 LETTA_CONV_ID = os.environ.get("LETTA_CONV_ID", "")  # optional: pin to a conversation
 ALLOWED_SENDERS = set(
     s.strip() for s in os.environ.get("ALLOWED_SENDERS", "").split(",") if s.strip()

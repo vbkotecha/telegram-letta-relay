@@ -51,65 +51,46 @@ async def send_to_letta(message_text: str, sender_name: str) -> str:
     }
 
     payload = {
-        "message": message_text,
-        "role": "user",
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": message_text}],
+            }
+        ],
+        "stream": False,
     }
 
-    # Build URL — use /messages if conversation pinned, else /agents/{id}/messages
-    if LETTA_CONV_ID:
-        url = f"{LETTA_API_URL}/v1/agents/{LETTA_AGENT_ID}/messages"
-        payload["stream"] = False
-        payload.pop("stream", None)
-        # Use conversation endpoint
-        url = f"{LETTA_API_URL}/v1/conversations/{LETTA_CONV_ID}/messages"
-    else:
-        url = f"{LETTA_API_URL}/v1/agents/{LETTA_AGENT_ID}/messages"
-
-    payload["stream"] = False
+    url = f"{LETTA_API_URL}/v1/agents/{LETTA_AGENT_ID}/messages"
 
     async with httpx.AsyncClient(timeout=120) as client:
         resp = await client.post(url, headers=headers, json=payload)
 
         if resp.status_code != 200:
-            print(f"[ERROR] Letta API returned {resp.status_code}: {resp.text}")
+            print(f"[ERROR] Letta API returned {resp.status_code}: {resp.text[:500]}")
             return f"⚠️ Agent error ({resp.status_code}). Check relay logs."
 
         data = resp.json()
-        print(f"[DEBUG] Letta response keys: {list(data.keys()) if isinstance(data, dict) else type(data)}")
+        print(f"[DEBUG] Response type: {type(data)}")
 
-        # Parse Letta response format
+        # Parse Letta response — extract assistant_message content
         agent_messages = []
-        if isinstance(data, list):
-            for msg in data:
-                if isinstance(msg, dict) and msg.get("message_type") == "assistant_message":
-                    content = msg.get("content", "")
-                    if isinstance(content, list):
-                        for item in content:
-                            if isinstance(item, dict) and item.get("type") == "text":
-                                agent_messages.append(item["text"])
-                            elif isinstance(item, str):
-                                agent_messages.append(item)
-                    elif isinstance(content, str):
-                        agent_messages.append(content)
-        elif isinstance(data, dict):
-            # Single response object
-            steps = data.get("steps", [])
-            for step in steps:
-                if isinstance(step, dict):
-                    if step.get("message_type") == "assistant_message":
-                        content = step.get("content", "")
-                        if isinstance(content, str):
-                            agent_messages.append(content)
-                        elif isinstance(content, list):
-                            for item in content:
-                                if isinstance(item, dict) and item.get("type") == "text":
-                                    agent_messages.append(item["text"])
+        messages = data.get("messages", []) if isinstance(data, dict) else data
+        if not messages and isinstance(data, dict):
+            messages = data.get("steps", [])
 
-            # Fallback: check for direct content
-            if not agent_messages:
-                content = data.get("content", data.get("message", ""))
-                if content:
-                    agent_messages.append(str(content))
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("message_type") == "assistant_message":
+                content = msg.get("content", "")
+                if isinstance(content, str) and content.strip():
+                    agent_messages.append(content)
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            agent_messages.append(item["text"])
+                        elif isinstance(item, str):
+                            agent_messages.append(item)
 
         full_response = "\n".join(agent_messages) if agent_messages else "⚠️ No response from agent."
         return full_response

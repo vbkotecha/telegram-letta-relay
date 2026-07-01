@@ -43,8 +43,7 @@ async def call_agent(text):
                     for i in ct:
                         if isinstance(i, dict) and i.get("type") == "text": out.append(i["text"])
                         elif isinstance(i, str): out.append(i)
-        return "
-".join(out) if out else "No response from agent."
+        return "\n".join(out) if out else "No response from agent."
 
 async def process(chat_id, text, name, sid):
     stop = asyncio.Event()

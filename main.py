@@ -1,168 +1,90 @@
-"""
-Telegram → Letta Agent Relay
-Receives Telegram webhooks, forwards to Letta agent API, sends response back.
-Always-on via Railway. No desktop app polling needed.
-"""
+"""Telegram-Letta Relay: webhook -> background task -> agent -> reply"""
+import os, json, asyncio, httpx
+from fastapi import FastAPI, Request, Response, BackgroundTasks
 
-import os
-import json
-import asyncio
-import httpx
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse
-
-# === CONFIG (from env vars) ===
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 LETTA_API_URL = os.environ.get("LETTA_API_URL", "https://api.letta.com")
 LETTA_API_KEY = os.environ.get("LETTA_API_KEY", "")
 LETTA_AGENT_ID = os.environ.get("LETTA_AGENT_ID", "")
-LETTA_CONV_ID = os.environ.get("LETTA_CONV_ID", "")  # optional: pin to a conversation
-ALLOWED_SENDERS = set(
-    s.strip() for s in os.environ.get("ALLOWED_SENDERS", "").split(",") if s.strip()
-)
+ALLOWED_SENDERS = set(s.strip() for s in os.environ.get("ALLOWED_SENDERS", "").split(",") if s.strip())
 
 app = FastAPI(title="Telegram-Letta Relay")
 
+async def tg_send(chat_id, text):
+    async with httpx.AsyncClient(timeout=60) as c:
+        for chunk in [text[i:i+4000] for i in range(0, len(text), 4000)]:
+            await c.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json={"chat_id": chat_id, "text": chunk, "parse_mode": "HTML"})
+            if len(text) > 4000: await asyncio.sleep(0.3)
 
-async def send_telegram_message(chat_id: int, text: str):
-    """Send a message back to the Telegram user."""
-    async with httpx.AsyncClient(timeout=60) as client:
-        # Telegram has a 4096 char limit per message
-        # Split long responses into chunks
-        chunks = [text[i:i+4000] for i in range(0, len(text), 4000)]
-        for chunk in chunks:
-            await client.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={
-                    "chat_id": chat_id,
-                    "text": chunk,
-                    "parse_mode": "HTML",
-                },
-            )
-            if len(chunks) > 1:
-                await asyncio.sleep(0.3)  # avoid rate limits
+async def typing_loop(chat_id, stop):
+    async with httpx.AsyncClient(timeout=10) as c:
+        while not stop.is_set():
+            try: await c.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendChatAction", json={"chat_id": chat_id, "action": "typing"})
+            except: pass
+            await asyncio.sleep(4)
 
-
-async def send_to_letta(message_text: str, sender_name: str) -> str:
-    """Send message to Letta agent and get the response."""
-    headers = {
-        "Authorization": f"Bearer {LETTA_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    payload = {
-        "messages": [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": message_text}],
-            }
-        ],
-        "stream": False,
-    }
-
+async def call_agent(text):
+    headers = {"Authorization": f"Bearer {LETTA_API_KEY}", "Content-Type": "application/json"}
+    payload = {"messages": [{"role": "user", "content": [{"type": "text", "text": text}]}], "stream": False}
     url = f"{LETTA_API_URL}/v1/agents/{LETTA_AGENT_ID}/messages"
+    async with httpx.AsyncClient(timeout=300) as c:
+        r = await c.post(url, headers=headers, json=payload)
+        if r.status_code != 200: return f"Agent error ({r.status_code})"
+        d = r.json()
+        msgs = d.get("messages", []) if isinstance(d, dict) else d
+        if not msgs and isinstance(d, dict): msgs = d.get("steps", [])
+        out = []
+        for m in msgs:
+            if not isinstance(m, dict): continue
+            if m.get("message_type") == "assistant_message":
+                ct = m.get("content", "")
+                if isinstance(ct, str) and ct.strip(): out.append(ct)
+                elif isinstance(ct, list):
+                    for i in ct:
+                        if isinstance(i, dict) and i.get("type") == "text": out.append(i["text"])
+                        elif isinstance(i, str): out.append(i)
+        return "
+".join(out) if out else "No response from agent."
 
-    async with httpx.AsyncClient(timeout=120) as client:
-        resp = await client.post(url, headers=headers, json=payload)
-
-        if resp.status_code != 200:
-            print(f"[ERROR] Letta API returned {resp.status_code}: {resp.text[:500]}")
-            return f"⚠️ Agent error ({resp.status_code}). Check relay logs."
-
-        data = resp.json()
-        print(f"[DEBUG] Response type: {type(data)}")
-
-        # Parse Letta response — extract assistant_message content
-        agent_messages = []
-        messages = data.get("messages", []) if isinstance(data, dict) else data
-        if not messages and isinstance(data, dict):
-            messages = data.get("steps", [])
-
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            if msg.get("message_type") == "assistant_message":
-                content = msg.get("content", "")
-                if isinstance(content, str) and content.strip():
-                    agent_messages.append(content)
-                elif isinstance(content, list):
-                    for item in content:
-                        if isinstance(item, dict) and item.get("type") == "text":
-                            agent_messages.append(item["text"])
-                        elif isinstance(item, str):
-                            agent_messages.append(item)
-
-        full_response = "\n".join(agent_messages) if agent_messages else "⚠️ No response from agent."
-        return full_response
-
+async def process(chat_id, text, name, sid):
+    stop = asyncio.Event()
+    task = asyncio.create_task(typing_loop(chat_id, stop))
+    try:
+        resp = await call_agent(text)
+    except Exception as e:
+        resp = f"Agent failed: {str(e)[:100]}"
+    finally:
+        stop.set(); task.cancel()
+        try: await task
+        except: pass
+    await tg_send(chat_id, resp)
 
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "telegram-letta-relay"}
 
-
 @app.get("/")
 async def root():
-    return {"service": "telegram-letta-relay", "health": "/health", "webhook": "/webhook"}
-
+    return {"service": "telegram-letta-relay"}
 
 @app.post("/webhook")
-async def telegram_webhook(request: Request):
-    """Receive Telegram updates and relay to Letta agent."""
-    try:
-        body = await request.json()
-        print(f"[WEBHOOK] Received: {json.dumps(body)[:500]}")
-    except Exception as e:
-        print(f"[ERROR] Failed to parse webhook body: {e}")
-        return Response(status_code=400)
-
-    # Extract message
-    message = body.get("message")
-    if not message:
-        # Could be callback_query, edited_message, etc.
-        print("[WEBHOOK] No message field, ignoring")
+async def webhook(request: Request, background_tasks: BackgroundTasks):
+    try: body = await request.json()
+    except: return Response(status_code=400)
+    msg = body.get("message")
+    if not msg: return Response(status_code=200)
+    cid = msg.get("chat", {}).get("id")
+    s = msg.get("from", {})
+    sid = str(s.get("id", ""))
+    name = s.get("first_name", s.get("username", "Unknown"))
+    text = msg.get("text", "")
+    if not text: return Response(status_code=200)
+    if ALLOWED_SENDERS and sid not in ALLOWED_SENDERS:
+        await tg_send(cid, "Unauthorized.")
         return Response(status_code=200)
-
-    chat_id = message.get("chat", {}).get("id")
-    sender = message.get("from", {})
-    sender_id = str(sender.get("id", ""))
-    sender_name = sender.get("first_name", sender.get("username", "Unknown"))
-    text = message.get("text", "")
-
-    if not text:
-        print("[WEBHOOK] No text in message, ignoring")
-        return Response(status_code=200)
-
-    # Authorization check
-    if ALLOWED_SENDERS and sender_id not in ALLOWED_SENDERS:
-        print(f"[BLOCKED] Sender {sender_id} ({sender_name}) not in allowlist")
-        await send_telegram_message(chat_id, "⛔ Unauthorized. This bot is private.")
-        return Response(status_code=200)
-
-    print(f"[RELAY] {sender_name} ({sender_id}): {text[:100]}")
-
-    # Send typing indicator
-    async with httpx.AsyncClient(timeout=10) as client:
-        await client.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendChatAction",
-            json={"chat_id": chat_id, "action": "typing"},
-        )
-
-    # Forward to Letta agent
-    try:
-        response_text = await send_to_letta(text, sender_name)
-        print(f"[RELAY] Agent response length: {len(response_text)} chars")
-    except Exception as e:
-        print(f"[ERROR] Letta API call failed: {e}")
-        response_text = f"⚠️ Agent connection failed: {str(e)[:100]}"
-
-    # Send response back to Telegram
-    await send_telegram_message(chat_id, response_text)
-
+    background_tasks.add_task(process, cid, text, name, sid)
     return Response(status_code=200)
-
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
